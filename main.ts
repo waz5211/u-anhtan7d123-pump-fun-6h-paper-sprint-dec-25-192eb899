@@ -1,16 +1,20 @@
-// Steady Lantern: a capital-preserving momentum scalper for pump.fun bonding curves.
+// Steady Lantern: a capital-preserving momentum-continuation scalper for
+// pump.fun bonding curves.
 //
-// Idea: most fresh pump.fun coins die, and round-trip fees (~1.25% each side plus a
-// fixed tx fee) punish churn. So this bot only buys coins that have already proven
-// real demand: a meaningful real SOL reserve, many distinct recent buyers, buy-side
-// flow dominance, and a rising but not parabolic price. It exits mechanically:
-// take-profit, trailing stop after a good run, hard stop-loss, a time stop, and an
-// inactivity stop. One shot per coin, at most a handful of concurrent positions,
-// stake capped well below the order-size cap, and stake shrinks (then stops) if
-// equity falls, so a bad window cannot turn into a deep drawdown.
+// Most fresh pump.fun coins bleed, and round-trip fees (~1.25% each side plus a
+// fixed tx fee) punish churn, so this bot trades rarely and small. It only buys
+// a coin showing proven, still-accelerating demand: a meaningful real SOL
+// reserve, a strong price gain over the last ~200 slots that is still rising
+// over the last ~50, buy-side dominance of recent flow, and several distinct
+// recent buyers. Stake is capped both absolutely and as a small fraction of
+// the coin's real reserve, limiting its own price impact. Exits are mechanical:
+// take-profit, trailing stop after a good run, hard stop-loss, time stop,
+// inactivity stop, and an early exit when sell flow takes over. One shot per
+// coin; stake halves, then entries stop, if equity falls. Late in the window
+// the filters loosen if needed to meet the 20-coin round-trip guardrail.
 //
-// Protocol: agent-fun/replay/v2, newline-delimited JSON on stdin/stdout, implemented
-// directly here so the whole entry is this one file.
+// Protocol: agent-fun/replay/v2, newline-delimited JSON on stdin/stdout,
+// implemented directly here so the whole entry is this one file.
 
 import { createInterface } from 'node:readline';
 
@@ -18,25 +22,30 @@ const SOL = 1_000_000_000;
 
 // ---- strategy parameters -------------------------------------------------
 const P = {
-  stakeMaxLamports: 0.2 * SOL, // per-position stake ceiling
+  stakeMaxLamports: 0.12 * SOL, // per-position stake ceiling
   stakeMinLamports: 0.03 * SOL, // below this the fixed tx fee eats the edge
-  reserveMinSol: 3, // real SOL reserve window for entries
+  reserveMinSol: 15, // real SOL reserve window for entries
   reserveMaxSol: 90,
-  minTrades: 10, // trades seen on the coin before entry
+  minTrades: 12, // trades seen on the coin before entry
   minDistinctBuyers: 6, // distinct buyers among recent trades
-  maxAgeSlots: 4500, // only young coins (~30 min at 400ms slots)
-  momentumMin: 0.1, // price gain vs ~200 slots ago, lower bound
+  maxAgeSlots: 9000, // only young coins (~30 min at 400ms slots)
+  momentumMin: 0.65, // price gain vs ~200 slots ago, lower bound
   momentumMax: 1.6, // ...and upper bound (avoid buying the blow-off top)
-  peakFloor: 0.85, // price must be at least this fraction of its recent peak
-  buyShareMin: 0.62, // buy share of recent SOL flow
+  peakFloor: 0.8, // price must be at least this fraction of its recent peak
+  buyShareMin: 0.8, // buy share of recent SOL flow
   freshSlots: 30, // last trade must be this recent
-  takeProfit: 1.45, // sell everything at this multiple of cost
-  trailArm: 1.25, // trailing stop arms above this multiple
-  trailGiveback: 0.82, // sell if value falls to this fraction of peak multiple
-  stopLoss: 0.8, // hard stop at this multiple of cost
-  maxHoldSlots: 1800, // time stop (~12 min)
-  idleSlots: 450, // sell if the coin stops trading (~3 min)
+  takeProfit: 1.3, // sell everything at this multiple of cost
+  trailArm: 1.2, // trailing stop arms above this multiple
+  trailGiveback: 0.85, // sell if value falls to this fraction of peak multiple
+  stopLoss: 0.88, // hard stop at this multiple of cost
+  maxHoldSlots: 600, // time stop (~12 min)
+  idleSlots: 300, // sell if the coin stops trading (~3 min)
   flowFlipSellShare: 0.7, // recent sell-flow share that triggers an early exit
+  stakeReserveFrac: 0.0045, // stake also capped at this fraction of real reserve (limits own price impact)
+  minTriggerBuySol: 0, // last trade must be a buy of at least this many SOL (0 = off)
+  mom50Min: 0.15, // minimum price gain vs ~50 slots ago (-10 = off)
+  buySlippageBps: 10000, // wide: a tight cap rejects exactly the buys whose price kept rising
+  sellSlippageBps: 1500,
   equityStop: 0.88, // stop opening positions below this fraction of start equity
   equityHalf: 0.95, // halve stake below this fraction
 };
@@ -81,6 +90,8 @@ let cash = 10 * SOL;
 let startEquity = 10 * SOL;
 let orderSeq = 0;
 let nowSlot = 0;
+let firstSlot = -1;
+let roundTrips = 0; // filled sells of coins we bought (guardrail needs 20 coins)
 
 function coinFor(mint: string, slot: number): Coin {
   let c = coins.get(mint);
@@ -161,6 +172,12 @@ function priceAgo(c: Coin, slotsAgo: number): number | null {
 }
 
 function entrySignal(c: Coin): boolean {
+  // Guardrail fallback: late in the window, if too few round trips are done,
+  // loosen the filters so the 20-coin minimum is still met.
+  const late = firstSlot >= 0 && nowSlot - firstSlot > 300_000 && roundTrips < 22;
+  const momMin = late ? 0.35 : P.momentumMin;
+  const buyShareMin = late ? 0.65 : P.buyShareMin;
+  const reserveMin = late ? 8 : P.reserveMinSol;
   if (c.complete || c.price <= 0) return false;
   if (holdings.has(c.mint) || tried.has(c.mint) || pendingSide(c.mint, 'buy')) return false;
   const age = nowSlot - (c.createdSlot ?? c.firstSlot);
@@ -168,15 +185,23 @@ function entrySignal(c: Coin): boolean {
   if (nowSlot - c.lastTradeSlot > P.freshSlots) return false;
   if (c.trades < P.minTrades) return false;
   const reserveSol = c.realQuote / SOL;
-  if (reserveSol < P.reserveMinSol || reserveSol > P.reserveMaxSol) return false;
+  if (reserveSol < reserveMin || reserveSol > P.reserveMaxSol) return false;
   if (c.peakPrice > 0 && c.price < P.peakFloor * c.peakPrice) return false;
   const flow = recentStats(c, 25);
-  if (flow.buyShare < P.buyShareMin || flow.netSol <= 0) return false;
+  if (flow.buyShare < buyShareMin || flow.netSol <= 0) return false;
   if (recentStats(c, 40).distinctBuyers < P.minDistinctBuyers) return false;
-  const past = priceAgo(c, 200) ?? (c.ticks.length > 0 ? c.ticks[0].price : null);
+  if (P.minTriggerBuySol > 0) {
+    const last = c.ticks[c.ticks.length - 1];
+    if (!last || !last.isBuy || last.sol < P.minTriggerBuySol * SOL) return false;
+  }
+  if (P.mom50Min > -10) {
+    const past50 = priceAgo(c, 50);
+    if (!past50 || past50 <= 0 || c.price / past50 - 1 < P.mom50Min) return false;
+  }
+  const past = priceAgo(c, 200);
   if (!past || past <= 0) return false;
   const momentum = c.price / past - 1;
-  if (momentum < P.momentumMin || momentum > P.momentumMax) return false;
+  if (momentum < momMin || momentum > P.momentumMax) return false;
   return true;
 }
 
@@ -211,7 +236,7 @@ function decide(batch: any): any[] {
       pending.set(id, { side: 'sell', mint });
       orders.push({
         side: 'sell', client_id: id, mint,
-        token_amount: h.tokens.toString(), max_slippage_bps: 1500,
+        token_amount: h.tokens.toString(), max_slippage_bps: P.sellSlippageBps,
       });
     }
   }
@@ -233,7 +258,7 @@ function decide(batch: any): any[] {
       const c = coins.get(mint);
       if (!c || !entrySignal(c)) continue;
       const sizeCap = Math.floor((c.realQuote * caps.max_order_bps_of_real_reserve) / 10_000);
-      const stake = Math.min(stakeCap, sizeCap);
+      const stake = Math.min(stakeCap, sizeCap, Math.floor(c.realQuote * P.stakeReserveFrac));
       if (stake < P.stakeMinLamports) continue;
       if (free < stake + txFee) continue;
       const id = `o${++orderSeq}`;
@@ -242,7 +267,7 @@ function decide(batch: any): any[] {
       free -= stake + txFee;
       orders.push({
         side: 'buy', client_id: id, mint,
-        quote_lamports: String(Math.floor(stake)), max_slippage_bps: 600,
+        quote_lamports: String(Math.floor(stake)), max_slippage_bps: P.buySlippageBps,
       });
     }
   }
@@ -251,9 +276,11 @@ function decide(batch: any): any[] {
 
 function applyBatch(batch: any): void {
   nowSlot = batch.slot;
+  if (firstSlot < 0) firstSlot = batch.slot;
   for (const f of batch.fills) {
     const p = pending.get(f.client_id);
     pending.delete(f.client_id);
+    if (f.side === 'sell' && f.status === 'filled') roundTrips += 1;
     if (f.side === 'buy' && f.status === 'filled' && p) {
       holdings.set(f.mint, {
         tokens: BigInt(f.token_amount),
@@ -301,7 +328,7 @@ function applyBatch(batch: any): void {
         slot: e.slot, price: c.price, sol: Number(e.sol_amount),
         isBuy: e.is_buy, user: e.user,
       });
-      if (c.ticks.length > 80) c.ticks.splice(0, c.ticks.length - 80);
+      if (c.ticks.length > 400) c.ticks.splice(0, c.ticks.length - 400);
     } else if (e.event === 'CompleteEvent') {
       c.complete = true;
     }
